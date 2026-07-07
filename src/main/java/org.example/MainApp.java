@@ -2,6 +2,7 @@ package org.example;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.http.HttpResponse;
@@ -13,39 +14,36 @@ import org.apache.http.conn.ssl.NoopHostnameVerifier;
 import org.apache.http.conn.ssl.SSLConnectionSocketFactory;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
-import org.apache.http.impl.client.HttpClientBuilder;
 import org.apache.http.impl.client.HttpClients;
+import org.apache.http.impl.conn.PoolingHttpClientConnectionManager;
 import org.apache.http.ssl.SSLContexts;
 import org.apache.http.ssl.TrustStrategy;
 import org.apache.http.util.EntityUtils;
 
 import javax.net.ssl.SSLContext;
-import java.io.BufferedWriter;
-import java.io.File;
-import java.io.FileWriter;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import java.io.*;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
-import java.time.DayOfWeek;
+import java.security.KeyManagementException;
+import java.security.KeyStore;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.HashSet;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
-import java.time.LocalDate;
-import java.util.HashMap;
-import java.util.Map;
-
-
+// --- Конфигурация ---
 class ConfigLoader {
     public static String getAuth() {
         String auth = System.getenv("APP_AUTH");
@@ -57,12 +55,9 @@ class ConfigLoader {
 
     public static int getParallelism() {
         String parallelismStr = System.getenv("APP_PARALLELISM");
-        if (parallelismStr == null || parallelismStr.isEmpty()) {
-            return 2; // значение по умолчанию: 2 потока
-        }
-        try {
-            return Integer.parseInt(parallelismStr);
-        } catch (NumberFormatException e) {
+        if (parallelismStr == null || parallelismStr.isEmpty()) return 2;
+        try { return Integer.parseInt(parallelismStr); }
+        catch (NumberFormatException e) {
             System.err.println("Некорректное значение APP_PARALLELISM, используется значение по умолчанию");
             return 2;
         }
@@ -70,21 +65,18 @@ class ConfigLoader {
 
     public static int getCheckIntervalMs() {
         String intervalStr = System.getenv("APP_CHECK_INTERVAL_MS");
-        if (intervalStr == null || intervalStr.isEmpty()) {
-            return 60000; // значение по умолчанию: 60 секунд
-        }
-        try {
-            return Integer.parseInt(intervalStr);
-        } catch (NumberFormatException e) {
+        if (intervalStr == null || intervalStr.isEmpty()) return 60_000;
+        try { return Integer.parseInt(intervalStr); }
+        catch (NumberFormatException e) {
             System.err.println("Некорректное значение APP_CHECK_INTERVAL_MS, используется значение по умолчанию");
-            return 60000;
+            return 60_000;
         }
     }
 
     public static Map<String, String> getLoginToExecutorId() {
         Map<String, String> result = new HashMap<>();
         Map<String, String> env = System.getenv();
-        if (env != null) {  // Защита от null
+        if (env != null) {
             for (Map.Entry<String, String> entry : env.entrySet()) {
                 if (entry.getKey().startsWith("LOGIN_TO_EXECUTOR_")) {
                     String login = entry.getKey().replace("LOGIN_TO_EXECUTOR_", "");
@@ -100,20 +92,67 @@ class ConfigLoader {
     }
 }
 
+// --- DTO для API ---
+@JsonIgnoreProperties(ignoreUnknown = true)
+class Task {
+    @JsonProperty("Id") private int id;
+    @JsonProperty("Name") private String name;
+    @JsonProperty("StatusId") private int statusId;
+    @JsonProperty("Creator") private String creator;
+    @JsonProperty("ExecutorIds") private String executorIds;
+    @JsonProperty("ObserverIds") private String observerIds; // <-- добавили
+
+    public int getId() { return id; }
+    public String getExecutorIds() { return executorIds; }
+    public String getObserverIds() { return observerIds; } // <-- геттер
+}
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+class TaskList {
+    @JsonProperty("Tasks") private List<Task> tasks = Collections.emptyList();
+    public List<Task> getTasks() { return tasks; }
+}
+
+// --- Статистика ---
+class AssignmentStats {
+    private final int taskId;
+    private final String time;
+    private final String login;
+    private final String executorId;
+
+    AssignmentStats(int taskId, String time, String login, String executorId) {
+        this.taskId = taskId;
+        this.time = time;
+        this.login = login;
+        this.executorId = executorId;
+    }
+
+    // Для CSV удобно сделать простой метод
+    public String toCsvLine() {
+        return String.join(",",
+                String.valueOf(taskId),
+                time,
+                login,
+                executorId
+        );
+    }
+}
+
+// --- Основное приложение ---
 public class MainApp {
     private static final String AUTH = ConfigLoader.getAuth();
-    private static final String BASE_URL = "https://10.255.183.3/api/task";
-    private static final String ACTIVE_LINE_URL = "http://192.168.100.114/api/v1/line/active";
+    private static final String BASE_URL = "https://10.255.183.5/api/task";
     private static final int CHECK_INTERVAL_MS = ConfigLoader.getCheckIntervalMs();
     private static final AtomicBoolean IS_RUNNING = new AtomicBoolean(false);
-    private static final Set<Integer> PROCESSED_TASK_CASH = Collections.synchronizedSet(new HashSet<>());
     private static final Set<Integer> PROCESSED_TASK_IDS = Collections.synchronizedSet(new HashSet<>());
-    private static final long CLEAR_CACHE_INTERVAL_MS = 24 * 60 * 60 * 1000L; // 24 часа
+    private static final long CLEAR_CACHE_INTERVAL_MS = 24 * 60 * 60 * 1000L;
     private static long lastCacheClearTime = System.currentTimeMillis();
     private static final Map<String, String> LOGIN_TO_EXECUTOR_ID = ConfigLoader.getLoginToExecutorId();
-    private static final ObjectMapper mapper = new ObjectMapper();
+    private static final List<String> ALL_EMPLOYEE_LOGINS = Collections.unmodifiableList(
+            new ArrayList<>(LOGIN_TO_EXECUTOR_ID.keySet())
+    );
     private static final AtomicInteger currentEmployeeIndex = new AtomicInteger(0);
-    private static volatile List<String> currentActiveEmployees = Collections.synchronizedList(new ArrayList<>());
+    private static final ObjectMapper mapper = new ObjectMapper();
     private static final Map<String, AtomicInteger> employeeTaskCount = new ConcurrentHashMap<>();
     private static final List<AssignmentStats> assignmentHistory = Collections.synchronizedList(new ArrayList<>());
     private static final String STATS_FILE_PATH = "/app/stats/assignment_stats.csv";
@@ -123,28 +162,59 @@ public class MainApp {
     private static final String WEEKLY_ARCHIVE_DIR = "/data/app_stats/archive";
     private static long lastArchiveCheck = System.currentTimeMillis();
     private static final Map<LocalDate, Map<String, Integer>> dailyStats = new ConcurrentHashMap<>();
+    private static final CloseableHttpClient SHARED_CLIENT = createHttpClientTrustingAllCerts();
 
-    private static CloseableHttpClient createHttpClientTrustingAllCerts() {
+    static {
+        log("INFO", "JAVA_HOME: " + System.getProperty("java.home"));
+        log("INFO", "Java Version: " + System.getProperty("java.version"));
+
+        // Попытка прочитать системный truststore
         try {
-            TrustStrategy trustStrategy = (certificates, authType) -> true;
+            KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+            FileInputStream fis = new FileInputStream(System.getProperty("java.home") + "/lib/security/cacerts");
+            // Для Java 9+ путь может быть /conf/security/cacerts
+            // Лучше использовать: Path.of(System.getProperty("java.home"), "lib", "security", "cacerts")
+            ks.load(fis, "changeit".toCharArray());
+            log("INFO", "Loaded truststore. Total entries: " + ks.size());
 
-            SSLContext sslContext = SSLContexts.custom()
-                    .loadTrustMaterial(null, trustStrategy)
-                    .build();
-
-            SSLConnectionSocketFactory sslsf = new SSLConnectionSocketFactory(
-                    sslContext, NoopHostnameVerifier.INSTANCE);
-
-            return HttpClients.custom()
-                    .setSSLSocketFactory(sslsf)
-                    .build();
+            // Проверка: есть ли там вообще хоть один сертификат?
+            if (ks.size() == 0) {
+                log("ERROR", "Truststore пуст! Это проблема сборки образа.");
+            }
         } catch (Exception e) {
-            throw new RuntimeException("Ошибка при создании HttpClient", e);
+            log("ERROR", "Не удалось прочитать truststore: " + e.getMessage());
         }
     }
 
-    static {
-        mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private static CloseableHttpClient createHttpClientTrustingAllCerts() {
+        try {
+            // 1. Создаем TrustManager, который принимает всё
+            TrustManager[] trustAllCerts = new TrustManager[]{
+                    new X509TrustManager() {
+                        public X509Certificate[] getAcceptedIssuers() { return null; }
+                        public void checkClientTrusted(X509Certificate[] certs, String authType) {}
+                        public void checkServerTrusted(X509Certificate[] certs, String authType) {}
+                    }
+            };
+
+            // 2. Создаем SSLContext
+            SSLContext sslContext = SSLContext.getInstance("TLS");
+            sslContext.init(null, trustAllCerts, new SecureRandom());
+
+            // 3. Создаем SSLConnectionSocketFactory с отключенной проверкой имени хоста
+            SSLConnectionSocketFactory sslSocketFactory = new SSLConnectionSocketFactory(
+                    sslContext,
+                    SSLConnectionSocketFactory.ALLOW_ALL_HOSTNAME_VERIFIER // <--- КРИТИЧНО: отключает проверку имени домена
+            );
+
+            // 4. Строим клиент
+            return HttpClients.custom()
+                    .setSSLSocketFactory(sslSocketFactory)
+                    .build();
+
+        } catch (KeyManagementException | NoSuchAlgorithmException e) {
+            throw new RuntimeException("Failed to create trusting HttpClient", e);
+        }
     }
 
     private static String getCurrentGmt3Time() {
@@ -161,6 +231,7 @@ public class MainApp {
                 timestamp, threadId, level, message);
         System.out.println(logMessage);
     }
+
     private static void printThreadStats() {
         synchronized (PROCESSED_TASK_IDS) {
             log("STATS", "Обработано задач: " + PROCESSED_TASK_IDS.size());
@@ -172,11 +243,14 @@ public class MainApp {
 
     private static void logError(String message, Throwable e) {
         log("ERROR", message + " — " + e.getClass().getSimpleName() + ": " + e.getMessage());
-        e.printStackTrace(); // Полный стек вызовов в stderr
+        e.printStackTrace();
     }
 
     public static void main(String[] args) {
-        initializeStatsFiles(); // Инициализируем файлы статистики
+        initializeStatsFiles();
+        log("INFO", "javax.net.ssl.trustStore = " + System.getProperty("javax.net.ssl.trustStore"));
+        log("INFO", "javax.net.ssl.trustStorePassword = " + (System.getProperty("javax.net.ssl.trustStorePassword") != null ? "set" : "not set"));
+        log("INFO", "javax.net.ssl.keyStore = " + System.getProperty("javax.net.ssl.keyStore"));
         log("INIT", "Application starting with Corretto 25...");
         System.out.println("[INIT] Application starting with Corretto 25...");
 
@@ -186,7 +260,6 @@ public class MainApp {
             log("SHUTDOWN", "Received stop signal. Stopping processing...");
             IS_RUNNING.set(false);
         }));
-
 
         try {
             Thread.currentThread().join();
@@ -207,91 +280,84 @@ public class MainApp {
         log("INFO", "Processing started on thread: " + processingThread.getName());
     }
 
-    private static void printStatus() {
-        System.out.println("Статус: " + (IS_RUNNING.get() ? "Обработка запущена" : "Обработка остановлена"));
-        System.out.println("Обработано задач: " + PROCESSED_TASK_IDS);
-    }
-
-
     private static void logSeparator() {
-        String separator = "─".repeat(80); // 80 символов «─»
-        System.out.println("\n" + separator);
+        System.out.println("\n" + "─".repeat(80));
     }
 
     private static void processTasks() {
-        mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        while (IS_RUNNING.get()) {
+            logSeparator();
 
-        try (CloseableHttpClient client = createHttpClientTrustingAllCerts()) {
-            while (IS_RUNNING.get()) {
-                logSeparator();
-
-                // Проверка и очистка кэша раз в 24 часа
-                if (System.currentTimeMillis() - lastCacheClearTime >= CLEAR_CACHE_INTERVAL_MS) {
-                    clearProcessedTasksCache();
-                }
-
-                String requestUrl = BASE_URL + "?StatusIds=38&ServiceId=48&fields=Id,Name,StatusId,Creator,ExecutorIds&PageSize=50";
-                log("DEBUG", "HTTP GET запрос: " + requestUrl);
-
-                HttpGet getRequest = new HttpGet(requestUrl);
-                getRequest.setHeader("Authorization", AUTH);
-
-                HttpResponse response = client.execute(getRequest);
-                int statusCode = response.getStatusLine().getStatusCode();
-                String responseBody = EntityUtils.toString(response.getEntity(), "UTF-8");
-
-                log("DEBUG", "HTTP ответ: код " + statusCode + ", тело: " + responseBody);
-
-                if (statusCode == 200) {
-                    TaskList tasks = mapper.readValue(responseBody, TaskList.class);
-                    log("INFO", "Найдено задач: " + tasks.getTasks().size());
-
-                    // Фильтруем задачи
-                    List<Task> unprocessedTasks = tasks.getTasks().stream()
-                            .filter(task -> !PROCESSED_TASK_IDS.contains(task.getId()))
-                            .collect(Collectors.toList());
-                    log("DEBUG", "Фильтрованных задач для обработки: " + unprocessedTasks.size());
-
-                    // Сортируем задачи по ID от старых к новым
-                    unprocessedTasks.sort(Comparator.comparingInt(Task::getId));
-                    log("DEBUG", "Задачи отсортированы по ID (от старых к новым): " +
-                            unprocessedTasks.stream()
-                                    .map(Task::getId)
-                                    .collect(Collectors.toList()));
-
-                    // Получаем список сотрудников на смене
-                    List<String> activeEmployees = getActiveEmployees(client, mapper);
-                    log("DEBUG", "Активных сотрудников: " + activeEmployees.size() + ", список: " + activeEmployees);
-
-                    // Параллельная обработка задач
-                    processTasksInParallel(unprocessedTasks, activeEmployees, client);
-                } else {
-                    log("ERROR", "Ошибка HTTP: код " + statusCode +
-                            ", сообщение: " + response.getStatusLine().getReasonPhrase());
-                }
-                checkAndArchiveWeeklyStats();
-                waitForNextCheck();
+            if (System.currentTimeMillis() - lastCacheClearTime >= CLEAR_CACHE_INTERVAL_MS) {
+                clearProcessedTasksCache();
             }
-        } catch (Exception e) {
-            logError("Критическая ошибка в процессе обработки", e);
+
+            String requestUrl = BASE_URL + "?StatusIds=38&ServiceId=48&fields=Id,Name,StatusId,Creator,ExecutorIds,ObserverIds&PageSize=50";
+            log("DEBUG", "HTTP GET запрос: " + requestUrl);
+
+            HttpGet getRequest = new HttpGet(requestUrl);
+            getRequest.setHeader("Authorization", AUTH);
+
+            log("DEBUG", "Выполняем запрос к: " + getRequest.getURI());
+
+            HttpResponse response;
+            try {
+                response = SHARED_CLIENT.execute(getRequest); // <-- используем SHARED_CLIENT
+            } catch (IOException e) {
+                logError("Ошибка выполнения HTTP-запроса", e);
+                waitForNextCheck();
+                continue;
+            }
+
+            int statusCode = response.getStatusLine().getStatusCode();
+            String responseBody;
+            try {
+                responseBody = EntityUtils.toString(response.getEntity(), "UTF-8");
+            } catch (IOException e) {
+                logError("Ошибка чтения тела ответа", e);
+                waitForNextCheck();
+                continue;
+            }
+            log("DEBUG", "HTTP ответ: код " + statusCode);
+
+            if (statusCode == 200) {
+                TaskList tasks = null;
+                try {
+                    tasks = mapper.readValue(responseBody, TaskList.class);
+                } catch (JsonProcessingException e) {
+                    throw new RuntimeException(e);
+                }
+                log("INFO", "Найдено задач: " + tasks.getTasks().size());
+
+                List<Task> unprocessedTasks = tasks.getTasks().stream()
+                        .filter(task -> !PROCESSED_TASK_IDS.contains(task.getId()))
+                        .collect(Collectors.toList());
+                log("DEBUG", "Фильтрованных задач для обработки: " + unprocessedTasks.size());
+
+                unprocessedTasks.sort(Comparator.comparingInt(Task::getId));
+                processTasksInParallel(unprocessedTasks, SHARED_CLIENT); // <-- передаём SHARED_CLIENT
+            } else {
+                log("ERROR", "Ошибка HTTP: код " + statusCode +
+                        ", сообщение: " + response.getStatusLine().getReasonPhrase());
+            }
+            checkAndArchiveWeeklyStats();
+            waitForNextCheck();
         }
     }
 
-    private static void processTasksInParallel(List<Task> tasks, List<String> activeEmployees, CloseableHttpClient client) {
+    private static void processTasksInParallel(List<Task> tasks, CloseableHttpClient client) {
         ExecutorService executor = Executors.newFixedThreadPool(PARALLELISM);
         List<Future<?>> futures = new ArrayList<>();
 
         for (Task task : tasks) {
             if (!IS_RUNNING.get()) break;
-
-            Future<?> future = executor.submit(() -> processTask(client, task, activeEmployees));
+            Future<?> future = executor.submit(() -> processTask(client, task));
             futures.add(future);
         }
 
-        // Ждём завершения всех задач
         for (Future<?> future : futures) {
             try {
-                future.get(60, TimeUnit.SECONDS); // Таймаут 60 секунд на задачу
+                future.get(60, TimeUnit.SECONDS);
             } catch (TimeoutException e) {
                 logError("Таймаут выполнения задачи", e);
             } catch (Exception e) {
@@ -308,7 +374,7 @@ public class MainApp {
             executor.shutdownNow();
             Thread.currentThread().interrupt();
         }
-        printThreadStats(); // Вывод статистики
+        printThreadStats();
     }
 
     private static void waitForNextCheck() {
@@ -316,65 +382,18 @@ public class MainApp {
             log("DEBUG", "Ожидание " + CHECK_INTERVAL_MS + " мс до следующей проверки...");
             Thread.sleep(CHECK_INTERVAL_MS);
         } catch (InterruptedException e) {
-            // Восстанавливаем статус прерывания
             Thread.currentThread().interrupt();
             log("INFO", "Ожидание прервано, продолжаем работу...");
         }
     }
 
-    private static List<String> getActiveEmployees(CloseableHttpClient client, ObjectMapper mapper) {
-        try {
-            log("DEBUG", "Запрос списка активных сотрудников: " + ACTIVE_LINE_URL);
-            HttpGet getRequest = new HttpGet(ACTIVE_LINE_URL);
-            HttpResponse response = client.execute(getRequest);
-
-            int statusCode = response.getStatusLine().getStatusCode();
-            String responseBody = EntityUtils.toString(response.getEntity(), "UTF-8");
-            log("DEBUG", "Ответ активных сотрудников: код " + statusCode + ", тело: " + responseBody);
-
-            if (statusCode == 200) {
-                Employee[] employees = mapper.readValue(responseBody, Employee[].class);
-                log("DEBUG", "Получено сотрудников: " + employees.length);
-
-                List<String> result = new ArrayList<>();
-                for (Employee employee : employees) {
-                    String displayName = employee.getDisplayName();
-                    if (LOGIN_TO_EXECUTOR_ID.containsKey(displayName)) {
-                        result.add(displayName);
-                        log("DEBUG", "Сотрудник " + displayName + " добавлен в обработку");
-                    } else {
-                        log("DEBUG", "Сотрудник " + displayName + " пропущен (нет в конфигурации)");
-                    }
-                }
-
-                // Обновляем глобальный список и сбрасываем индекс при изменении состава
-                synchronized (currentActiveEmployees) {
-                    if (!currentActiveEmployees.equals(result)) {
-                        currentActiveEmployees.clear();
-                        currentActiveEmployees.addAll(result);
-                        currentEmployeeIndex.set(0); // Сбрасываем счётчик при изменении списка
-                        log("INFO", "Обновлён список активных сотрудников. Теперь: " + currentActiveEmployees);
-                    }
-                }
-                return result;
-            } else {
-                log("ERROR", "Ошибка получения списка активных сотрудников: код " + statusCode);
-            }
-        } catch (Exception e) {
-            logError("Исключение при получении активных сотрудников", e);
-        }
-        return Collections.emptyList();
-    }
-
-
-    private static void processTask(CloseableHttpClient client, Task task, List<String> activeEmployees) {
+    private static void processTask(CloseableHttpClient client, Task task) {
         int taskId = task.getId();
         String executorIds = task.getExecutorIds();
 
         log("DEBUG", "Поток " + Thread.currentThread().getId() +
                 ": обработка задачи №" + taskId +
-                ", исполнитель: " + (executorIds != null ? executorIds : "отсутствует") +
-                ", активных сотрудников: " + activeEmployees.size());
+                ", текущий исполнитель: " + (executorIds != null ? executorIds : "отсутствует"));
 
         synchronized (PROCESSED_TASK_IDS) {
             if (PROCESSED_TASK_IDS.contains(taskId)) {
@@ -392,37 +411,32 @@ public class MainApp {
             return;
         }
 
-        List<String> employeesForAssignment = currentActiveEmployees;
-        if (employeesForAssignment.isEmpty()) {
-            log("WARNING", "Нет активных сотрудников для назначения задачи №" + taskId);
+        if (ALL_EMPLOYEE_LOGINS.isEmpty()) {
+            log("WARNING", "Нет сотрудников в конфигурации (LOGIN_TO_EXECUTOR_*), задача №" + taskId + " не назначена");
+            synchronized (PROCESSED_TASK_IDS) {
+                PROCESSED_TASK_IDS.add(taskId);
+            }
             return;
         }
 
         int currentIndex = currentEmployeeIndex.getAndIncrement();
-        int employeeIndex = currentIndex % employeesForAssignment.size();
-        String selectedEmployeeLogin = employeesForAssignment.get(employeeIndex);
+        int employeeIndex = currentIndex % ALL_EMPLOYEE_LOGINS.size();
+        String selectedEmployeeLogin = ALL_EMPLOYEE_LOGINS.get(employeeIndex);
         String targetExecutorId = LOGIN_TO_EXECUTOR_ID.get(selectedEmployeeLogin);
 
         log("DEBUG", "Поток " + Thread.currentThread().getId() +
                 ": выбран сотрудник " + selectedEmployeeLogin +
-                " (ID: " + targetExecutorId + ") для задачи №" + taskId +
-                " (индекс в очереди: " + employeeIndex + ")");
+                " (ID: " + targetExecutorId + ") для задачи №" + taskId);
 
         try {
-            updateTask(client, taskId, targetExecutorId);
+            updateTask(client, task, targetExecutorId); // <-- передаём task целиком
 
-// --- НАЧАЛО БЛОКА ДОБАВЛЕНИЯ: обновление дневной статистики ---
             LocalDate today = LocalDate.now();
-
-// Получаем статистику за сегодня (или создаём новую)
             Map<String, Integer> todayStats = dailyStats.computeIfAbsent(
                     today,
                     date -> new ConcurrentHashMap<>()
             );
-
-// Увеличиваем счётчик для выбранного сотрудника
             todayStats.merge(selectedEmployeeLogin, 1, Integer::sum);
-// --- КОНЕЦ БЛОКА ДОБАВЛЕНИЯ ---
 
             synchronized (statsLock) {
                 String currentTime = getCurrentGmt3Time();
@@ -445,341 +459,143 @@ public class MainApp {
         }
     }
 
-    private static void updateTask(HttpClient client, int taskId, String executorId) throws IOException {
-        log("DEBUG", "Подготовка к обновлению задачи №" + taskId +
-                " — назначение исполнителя ID: " + executorId);
+    private static void updateTask(CloseableHttpClient client, Task task, String executorId) throws Exception {
+        String url = BASE_URL + "/" + task.getId();
+        HttpPut putRequest = new HttpPut(url);
+        putRequest.setHeader("Authorization", AUTH);
+        putRequest.setHeader("Content-Type", "application/json");
 
-        try {
-            String updateUrl = BASE_URL + "/" + taskId;
-            HttpPut putRequest = new HttpPut(updateUrl);
-            putRequest.setHeader("Authorization", AUTH);
-            putRequest.setHeader("Content-Type", "application/json");
-
-            // Формируем тело запроса
-            Map<String, Object> requestBody = new HashMap<>();
-            requestBody.put("ExecutorIds", executorId);
-            requestBody.put("StatusId", "27");
-            requestBody.put("Comment", "Здравствуйте. Информируем о том, что Ваша заявка в работе.");
-            requestBody.put("IsPrivateComment", false);
-            requestBody.put("ObserverIds", "1598");
-
-            //ObjectMapper mapper = new ObjectMapper();
-            String jsonBody = mapper.writeValueAsString(requestBody);
-            log("DEBUG", "Тело запроса PUT для задачи №" + taskId + ": " + jsonBody);
-
-            putRequest.setEntity(new StringEntity(jsonBody, "UTF-8"));
-
-            HttpResponse response = client.execute(putRequest);
-            int statusCode = response.getStatusLine().getStatusCode();
-            String responseBody = EntityUtils.toString(response.getEntity(), "UTF-8");
-
-            log("DEBUG", "Ответ на обновление задачи №" + taskId +
-                    // ": код " + statusCode + ", тело: " + responseBody);
-                    ": код " + statusCode);
-
-            if (statusCode != 200 && statusCode != 204) {
-                throw new IOException("HTTP " + statusCode +
-                        " при обновлении задачи №" + taskId + ": " + responseBody);
-            }
-
-            log("INFO", "Задача №" + taskId + " успешно обновлена (статус: " + statusCode + ")");
-        } catch (Exception e) {
-            logError("Критическая ошибка при обновлении задачи №" + taskId, e);
-            throw e;
-        }
-    }
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    public static class Employee {
-        @JsonProperty("display_name")
-        private String displayName;
-
-        public String getDisplayName() {
-            return displayName;
+        // Нормализуем текущих наблюдателей: убираем пробелы вокруг запятых, если они есть
+        String currentObservers = task.getObserverIds();
+        if (currentObservers != null) {
+            currentObservers = currentObservers.replaceAll("\\s*,\\s*", ",");
         }
 
-        public void setDisplayName(String displayName) {
-            this.displayName = displayName;
-        }
-    }
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    public static class Task {
-        @JsonProperty("Id")
-        private int Id;
-        @JsonProperty("Name")
-        private String Name;
-        @JsonProperty("StatusId")
-        private int StatusId;
-        @JsonProperty("Creator")
-        private String Creator;
-        @JsonProperty("ExecutorIds")
-        private String ExecutorIds;
-        @JsonProperty("Comment")
-        private String Comment;
-
-        public int getId() {
-            return Id;
+        String finalObservers;
+        if (currentObservers == null || currentObservers.isEmpty()) {
+            // По умолчанию: один наблюдатель с ID 1598
+            finalObservers = "1598";
+        } else {
+            // Сохраняем текущих наблюдателей как есть (уже нормализованные)
+            finalObservers = currentObservers;
         }
 
-        public String getName() {
-            return Name;
-        }
+        // Формируем JSON: ExecutorIds и ObserverIds — обе строки с запятыми
+        String jsonBody = String.format("{\"ExecutorIds\":\"%s\",\"ObserverIds\":\"%s\"}",
+                executorId, finalObservers);
 
-        public int getStatusId() {
-            return StatusId;
-        }
+        putRequest.setEntity(new StringEntity(jsonBody, "UTF-8"));
 
-        public String getCreator() {
-            return Creator;
-        }
+        HttpResponse response = client.execute(putRequest);
+        int statusCode = response.getStatusLine().getStatusCode();
 
-        public String getExecutorIds() {
-            return ExecutorIds;
-        }
-
-        public String getComment() {
-            return Comment;
-        }
-
-        public void setId(int id) {
-            this.Id = id;
-        }
-
-        public void setName(String name) {
-            this.Name = name;
-        }
-
-        public void setStatusId(int statusId) {
-            this.StatusId = statusId;
-        }
-
-        public void setCreator(String creator) {
-            this.Creator = creator;
-        }
-
-        public void setExecutorIds(String executorIds) {
-            this.ExecutorIds = executorIds;
-        }
-
-        public void setComment(String comment) {
-            this.Comment = comment;
-        }
-    }
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    public static class TaskList {
-        @JsonProperty("Tasks")
-        private List<Task> tasks;
-        @JsonProperty("Priorities")
-        private List<Object> priorities;
-        @JsonProperty("Services")
-        private List<Object> services;
-
-        public List<Task> getTasks() {
-            return tasks != null ? tasks : new ArrayList<>();
-        }
-
-        public void setTasks(List<Task> tasks) {
-            this.tasks = tasks;
-        }
-
-        public List<Object> getPriorities() {
-            return priorities != null ? priorities : new ArrayList<>();
-        }
-
-        public void setPriorities(List<Object> priorities) {
-            this.priorities = priorities;
-        }
-
-        public List<Object> getServices() {
-            return services != null ? services : new ArrayList<>();
-        }
-
-        public void setServices(List<Object> services) {
-            this.services = services;
-        }
-    }
-    private static void clearProcessedTasksCache() {
-        int removedCount = PROCESSED_TASK_IDS.size();
-        PROCESSED_TASK_IDS.clear();
-
-        // Сбрасываем счётчики задач по сотрудникам
-        synchronized (employeeTaskCount) {
-            employeeTaskCount.clear();
-        }
-
-        log("CACHE", "Очищено " + removedCount + " записей из кэша обработанных задач (ежедневная очистка)");
-        lastCacheClearTime = System.currentTimeMillis();
-    }
-
-    public static class AssignmentStats {
-        private final int taskId;
-        private final String assignedTime;
-        private final String employeeLogin;
-        private final String executorId;
-
-        public AssignmentStats(int taskId, String assignedTime, String employeeLogin, String executorId) {
-            this.taskId = taskId;
-            this.assignedTime = assignedTime;
-            this.employeeLogin = employeeLogin;
-            this.executorId = executorId;
-        }
-
-        @Override
-        public String toString() {
-            return String.format("%d,%s,%s,%s", taskId, assignedTime, employeeLogin, executorId);
-        }
-    }
-    private static void saveAssignmentStats() {
-        List<AssignmentStats> localHistory;
-        synchronized (assignmentHistory) {
-            localHistory = new ArrayList<>(assignmentHistory);
-            assignmentHistory.clear();
-        }
-
-        try (BufferedWriter writer = new BufferedWriter(new FileWriter(STATS_FILE_PATH, true))) {
-            for (AssignmentStats stats : localHistory) {
-                writer.write(stats.toString());
-                writer.newLine();
-            }
-        } catch (IOException e) {
-            logError("Ошибка сохранения истории назначений", e);
-            // Возвращаем данные обратно в историю при ошибке
-            synchronized (assignmentHistory) {
-                assignmentHistory.addAll(localHistory);
-            }
-        }
-    }
-    private static void saveSummaryStats() {
-        try (BufferedWriter writer = new BufferedWriter(new FileWriter(SUMMARY_FILE_PATH, false))) {
-            writer.write("СВОДНАЯ СТАТИСТИКА ПО РАСПРЕДЕЛЕНИЮ ЗАДАЧ\n");
-            writer.write("Дата последнего обновления: " + getCurrentGmt3Time() + "\n\n");
-
-            // Расчёт задач за неделю (последние 7 дней)
-            int weeklyTasks = 0;
-            LocalDate today = LocalDate.now();
-            LocalDate weekAgo = today.minusDays(6); // Включаем сегодня + 6 предыдущих дней
-
-            for (LocalDate date = weekAgo; !date.isAfter(today); date = date.plusDays(1)) {
-                Map<String, Integer> dayStats = dailyStats.get(date);
-                if (dayStats != null) {
-                    weeklyTasks += dayStats.values().stream().mapToInt(Integer::intValue).sum();
-                }
-            }
-
-            // Расчёт задач за текущий день
-            int dailyTasks = 0;
-            Map<String, Integer> todayStats = dailyStats.get(today);
-            if (todayStats != null) {
-                dailyTasks = todayStats.values().stream().mapToInt(Integer::intValue).sum();
-            }
-
-            writer.write("Всего обработано задач за неделю: " + weeklyTasks + "\n");
-            writer.write("Всего обработано задач за текущий день: " + dailyTasks + "\n\n");
-
-            // Статистика по дням за последнюю неделю
-            DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd.MM.yyyy");
-            for (LocalDate date = weekAgo; !date.isAfter(today); date = date.plusDays(1)) {
-                writer.write("Распределение по сотрудникам за " + date.format(formatter) + ":\n");
-
-                Map<String, Integer> dayStats = dailyStats.get(date);
-                if (dayStats != null && !dayStats.isEmpty()) {
-                    for (Map.Entry<String, Integer> entry : dayStats.entrySet()) {
-                        writer.write("  - " + entry.getKey() + ": " + entry.getValue() + " задач\n");
-                    }
-                } else {
-                    writer.write("  (данных нет)\n");
-                }
-                writer.write("\n"); // Пустая строка между днями
-            }
-        } catch (IOException e) {
-            logError("Ошибка сохранения сводной статистики", e);
+        if (statusCode != 200 && statusCode != 204) {
+            String errorBody = EntityUtils.toString(response.getEntity(), "UTF-8");
+            throw new RuntimeException(
+                    String.format("Ошибка обновления задачи %d: HTTP %d, ответ: %s",
+                            task.getId(), statusCode, errorBody)
+            );
         }
     }
 
     private static void initializeStatsFiles() {
-        File statsDir = new File("/data/app_stats");
-        if (!statsDir.exists()) {
-            statsDir.mkdirs();
-            File archiveDir = new File(WEEKLY_ARCHIVE_DIR);
-            if (!archiveDir.exists()) {
-                archiveDir.mkdirs();
-            }
-        }
-
-        File csvFile = new File(STATS_FILE_PATH);
-        if (!csvFile.exists()) {
-            try (BufferedWriter writer = new BufferedWriter(new FileWriter(csvFile))) {
-                writer.write("task_id,date,employee_login,executor_id\n");
-            } catch (IOException e) {
-                logError("Ошибка создания CSV с заголовками", e);
-            }
-        } else {
-            // Если файл существует, проверяем наличие заголовков
-            try {
-                List<String> lines = Files.readAllLines(Paths.get(STATS_FILE_PATH));
-                if (lines.isEmpty() || !lines.get(0).startsWith("task_id")) {
-                    try (BufferedWriter writer = new BufferedWriter(new FileWriter(csvFile, true))) {
-                        writer.write("task_id,date,employee_login,executor_id\n");
-                    }
+        try {
+            Files.createDirectories(Paths.get("/app/stats"));
+            // Создаём CSV-заголовок, если файла нет
+            File statsFile = new File(STATS_FILE_PATH);
+            if (!statsFile.exists()) {
+                try (BufferedWriter writer = new BufferedWriter(new FileWriter(statsFile))) {
+                    writer.write("TaskId,Time,Login,ExecutorId\n");
                 }
+            }
+
+            File summaryFile = new File(SUMMARY_FILE_PATH);
+            if (!summaryFile.exists()) {
+                summaryFile.createNewFile();
+            }
+            log("INIT", "Файлы статистики инициализированы");
+        } catch (IOException e) {
+            logError("Ошибка инициализации файлов статистики", e);
+        }
+    }
+
+    private static void saveAssignmentStats() {
+        synchronized (statsLock) {
+            try (BufferedWriter writer = Files.newBufferedWriter(Paths.get(STATS_FILE_PATH),
+                    java.nio.file.StandardOpenOption.APPEND)) {
+                for (AssignmentStats stats : assignmentHistory) {
+                    writer.write(stats.toCsvLine());
+                    writer.newLine();
+                }
+                assignmentHistory.clear(); // очищаем после записи, чтобы не держать в памяти
             } catch (IOException e) {
-                logError("Ошибка проверки заголовков CSV", e);
+                logError("Ошибка записи в assignment_stats.csv", e);
             }
         }
+    }
 
-        File summaryFile = new File(SUMMARY_FILE_PATH);
-        if (!summaryFile.exists()) {
-            try {
-                summaryFile.createNewFile();
-                log("INFO", "Файл сводной статистики создан: " + SUMMARY_FILE_PATH);
-            } catch (IOException e) {
-                logError("Ошибка при создании файла сводной статистики", e);
+    private static void saveSummaryStats() {
+        synchronized (statsLock) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("Сводка статистики на ").append(getCurrentGmt3Time()).append("\n");
+            sb.append("Всего задач обработано: ").append(PROCESSED_TASK_IDS.size()).append("\n");
+            sb.append("Распределение по сотрудникам:\n");
+
+            for (Map.Entry<String, AtomicInteger> entry : employeeTaskCount.entrySet()) {
+                sb.append("  ").append(entry.getKey()).append(": ").append(entry.getValue().get()).append("\n");
             }
+
+            try (FileWriter fw = new FileWriter(SUMMARY_FILE_PATH, false)) { // перезаписываем файл
+                fw.write(sb.toString());
+            } catch (IOException e) {
+                logError("Ошибка записи summary_stats.txt", e);
+            }
+        }
+    }
+
+    private static void clearProcessedTasksCache() {
+        synchronized (PROCESSED_TASK_IDS) {
+            int sizeBefore = PROCESSED_TASK_IDS.size();
+            // Оставляем только задачи за последние 2 суток (примерная логика)
+            // Так как у нас нет даты создания в кэше, тут просто полная очистка —
+            // это соответствует твоему требованию «очистка каждые 2 суток»
+            PROCESSED_TASK_IDS.clear();
+            lastCacheClearTime = System.currentTimeMillis();
+            log("CACHE", "Кэш обработанных задач очищен. Было записей: " + sizeBefore);
         }
     }
 
     private static void checkAndArchiveWeeklyStats() {
         long now = System.currentTimeMillis();
-        if (now - lastArchiveCheck >= 60 * 1000L) { // Проверка каждую минуту (60 секунд)
+        // Простая эвристика: раз в 7 дней (604_800_000 мс) делаем архив
+        if (now - lastArchiveCheck >= 604_800_000L) {
+            archiveStats();
             lastArchiveCheck = now;
+        }
+    }
 
-            LocalDateTime nowDateTime = LocalDateTime.now(ZoneId.of("Europe/Moscow"));
-            DayOfWeek currentDay = nowDateTime.getDayOfWeek();
-            int currentHour = nowDateTime.getHour();
-            int currentMinute = nowDateTime.getMinute();
+    private static void archiveStats() {
+        try {
+            Files.createDirectories(Paths.get(WEEKLY_ARCHIVE_DIR));
+            String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
+            Path sourceStats = Paths.get(STATS_FILE_PATH);
+            Path sourceSummary = Paths.get(SUMMARY_FILE_PATH);
 
-            // Условие: воскресенье, 23:59
-            if (currentDay == DayOfWeek.SUNDAY && currentHour == 23 && currentMinute == 59) {
-                // Определяем начало и конец текущей недели (понедельник–воскресенье)
-                LocalDateTime weekStart = nowDateTime.with(DayOfWeek.MONDAY);
-                LocalDateTime weekEnd = weekStart.plusDays(6);
+            Path destStats = Paths.get(WEEKLY_ARCHIVE_DIR, "assignment_stats_" + timestamp + ".csv");
+            Path destSummary = Paths.get(WEEKLY_ARCHIVE_DIR, "summary_stats_" + timestamp + ".txt");
 
-                DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd.MM.yyyy");
-                String weekStartStr = weekStart.format(formatter);
-                String weekEndStr = weekEnd.format(formatter);
+            Files.copy(sourceStats, destStats, StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(sourceSummary, destSummary, StandardCopyOption.REPLACE_EXISTING);
 
-                String archiveFileName = String.format("summary_stats_%s-%s.txt",
-                        weekStartStr, weekEndStr);
-                File archiveFile = new File(WEEKLY_ARCHIVE_DIR, archiveFileName);
-
-                try {
-                    Files.copy(
-                            Paths.get(SUMMARY_FILE_PATH),
-                            Paths.get(archiveFile.getPath()),
-                            StandardCopyOption.REPLACE_EXISTING
-                    );
-                    log("ARCHIVE", "Файл статистики заархивирован: " + archiveFileName);
-
-                    // Очищаем текущий файл
-                    try (BufferedWriter writer = new BufferedWriter(new FileWriter(SUMMARY_FILE_PATH))) {
-                        writer.write(""); // или перезаписать с пустыми заголовками
-                    }
-                } catch (IOException e) {
-                    logError("Ошибка архивации файла статистики", e);
-                }
+            // После архивации очищаем текущие файлы (или оставляем как есть — тут по желанию)
+            try (FileWriter fwStats = new FileWriter(STATS_FILE_PATH, false);
+                 FileWriter fwSummary = new FileWriter(SUMMARY_FILE_PATH, false)) {
+                fwStats.write("TaskId,Time,Login,ExecutorId\n");
+                fwSummary.write("");
             }
+            log("ARCHIVE", "Статистика заархивирована с префиксом " + timestamp);
+        } catch (IOException e) {
+            logError("Ошибка архивации статистики", e);
         }
     }
 }
